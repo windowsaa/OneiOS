@@ -1,0 +1,188 @@
+# A07 4G profile checks (fork CI, not part of the upstream PR)
+#
+# This workflow lives on the contributor's fork only. It exists because the Galaxy A07 4G port
+# (docs/a07-4g.md) cannot be phone-tested from a build machine: this lane proves the profile, the
+# matcher, the manifest and the shell gate on every push, and uploads the logs a reviewer can read
+# instead of taking the contributor's word for it.
+#
+# It deliberately does NOT build Apple images, kernels or the Android runtime:
+#   * no Apple IPSW / kernelcache / cryptex may enter git or a runner artifact (CONTRIBUTING.md);
+#   * the kernel and image lanes need hours, a large toolchain and the owner's restore files.
+# What it does build is host code only: the profile tests, the config layer test, and (on request) a
+# release `oneios-tool` binary a phone tester can push to the device.
+name: "A07 4G profile checks"
+
+on:
+  push:
+    branches:
+      - "add-galaxy-a07-4g-support"
+      - "ci/a07-port-checks"
+    paths:
+      - "runtime/bridges/hw/**"
+      - "runtime/xnuhost/src/config.rs"
+      - "runtime/xnuhost/src/config/tests.rs"
+      - "tools/oneios-tool/crates/oneios-phone/**"
+      - "scripts/port/**"
+      - "profiles/host-galaxy-a07-mt6789.toml"
+      - "docs/a07-4g.md"
+      - "devices.json"
+      - ".github/workflows/a07-port-checks.yml"
+  pull_request:
+    paths:
+      - "runtime/bridges/hw/**"
+      - "runtime/xnuhost/src/config.rs"
+      - "tools/oneios-tool/crates/oneios-phone/**"
+      - "scripts/port/**"
+      - "devices.json"
+  workflow_dispatch:
+    inputs:
+      build_tool:
+        description: "Also build a release oneios-tool binary for the phone tester"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "a07-port-checks-${{ github.ref }}"
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: "always"
+
+jobs:
+  profile:
+    name: "Profile, matcher and shell gate"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: "Install Rust"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            runtime
+            tools/oneios-tool
+
+      - name: "Formatting is clean (both workspaces)"
+        run: |
+          cargo fmt --all --check --manifest-path runtime/Cargo.toml
+          cargo fmt --all --check --manifest-path tools/oneios-tool/Cargo.toml
+
+      - name: "Host table, matcher and the A07 row defaults"
+        run: |
+          cargo test --locked --manifest-path runtime/Cargo.toml -p onebridges --lib hw 2>&1 | tee a07-onebridges.log
+
+      - name: "CLI mirror, manifest and the committed devices.json"
+        run: |
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone 2>&1 | tee a07-phone.log
+
+      - name: "Shell preflight and its stand-in phones"
+        run: |
+          sh scripts/port/test-verify-host.sh 2>&1 | tee a07-verify-host.log
+
+      - name: "Whitespace"
+        run: git diff --check
+
+      - name: "Upload the logs"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "a07-profile-logs"
+          path: "a07-*.log"
+          if-no-files-found: warn
+
+  config:
+    name: "Config layer (iOS 16.5, hosted 2D, gpu=3d refused)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime
+
+      # A 16 GB runner, so the tests that size the guest from the build machine's own /proc/meminfo
+      # (ram=auto) pass here even though they cannot on a 2 GB box.
+      - name: "The A07 row drives the session"
+        run: |
+          cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost --lib -- \
+            config::tests::a07_host_profile_is_hosted_2d_on_its_own_panel \
+            config::tests::host_device 2>&1 | tee a07-config.log
+
+      - name: "Upload the log"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "a07-config-log"
+          path: "a07-config.log"
+          if-no-files-found: warn
+
+  tool:
+    name: "Release oneios-tool (for the phone tester)"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_tool }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/oneios-tool
+
+      - name: "Build"
+        run: |
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml
+
+      - name: "Checksum"
+        run: |
+          cd tools/oneios-tool/target/release
+          sha256sum oneios-tool > oneios-tool.sha256
+          cat oneios-tool.sha256
+
+      - name: "Upload the binary"
+        uses: actions/upload-artifact@v4
+        with:
+          name: "oneios-tool-linux-x86_64"
+          path: |
+            tools/oneios-tool/target/release/oneios-tool
+            tools/oneios-tool/target/release/oneios-tool.sha256
+
+  summary:
+    name: "Summary"
+    needs: [profile, config]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: "Write the job summary"
+        env:
+          PROFILE: ${{ needs.profile.result }}
+          CONFIG: ${{ needs.config.result }}
+        run: |
+          {
+            echo "## Galaxy A07 4G profile checks"
+            echo ""
+            echo "| lane | result |"
+            echo "|---|---|"
+            echo "| profile / matcher / shell gate | ${PROFILE} |"
+            echo "| config layer | ${CONFIG} |"
+            echo ""
+            echo "Host-tested only. **No phone boot is claimed by this workflow**: a session on a real"
+            echo "A07 4G is a manual step (docs/a07-4g.md section 9) and needs temporary root on the device."
+            echo ""
+            if [ "${PROFILE}" != "success" ] || [ "${CONFIG}" != "success" ]; then
+              echo "> A failing lane means the profile or its guards moved. Fix the cause in the branch"
+              echo "> before asking for review; the logs are in this run's artifacts."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
