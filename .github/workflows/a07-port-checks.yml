@@ -99,7 +99,7 @@ jobs:
           if-no-files-found: warn
 
   config:
-    name: "Config layer (iOS 16.5, hosted 2D, gpu=3d refused)"
+    name: "Config layer (both engines: hosted 2D, ikernel accepts gpu=3d)"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -116,7 +116,7 @@ jobs:
       - name: "The A07 row drives the session"
         run: |
           cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost --lib -- \
-            config::tests::a07_host_profile_is_hosted_2d_on_its_own_panel \
+            config::tests::a07 \
             config::tests::host_device 2>&1 | tee a07-config.log
 
       - name: "Upload the log"
